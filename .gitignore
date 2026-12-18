@@ -1,0 +1,25 @@
+# --- Generated data (never commit real data) ---
+**/inputs/data.duckdb
+**/inputs/*.duckdb*
+**/docs/CDM/hashed_files_list.json
+**/src/analysis-scripts/.Rhistory
+
+# --- Secrets / local environment ---
+.env
+.env.*
+!.env.example
+*.private.*
+
+# --- OS / editors / Python ---
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# --- Frontend build ---
+gui_aspire/node_modules/
+gui_aspire/dist/
+gui_aspire/.astro/
+
+# --- Local state of the simulated jobman CLI ---
+.fake-jobman/

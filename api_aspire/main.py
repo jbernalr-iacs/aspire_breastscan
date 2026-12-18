@@ -29,8 +29,18 @@ from fastapi.responses import StreamingResponse
 import httpx
 import signal
 from datetime import datetime
+from jobman_cli import JobmanCommandError, JobmanError, JobmanNotFound, JobmanParseError, JobmanTimeout
+from jobs import JobService, JobStore
 
 SCRIPTS_REL_PATH = "src/analysis-scripts"
+
+# Folder holding the CDMB projects. Defaults to the historical location next to
+# this file; in a VRE it can point to the persistent home so that jobman jobs
+# (which mount it at the same path) see the same files.
+PROJECTS_DIR = os.environ.get(
+    "ASPIRE_PROJECTS_DIR",
+    os.path.join(os.path.dirname(os.path.realpath(__file__)), "projects"),
+)
 
 HASH_SECRET = os.environ.get(
     "ASPIRE_HASH_SECRET",
@@ -80,7 +90,7 @@ def _bs_encrypt(master_key: str, plaintext: bytes) -> bytes:
 
 
 def get_project_path_by_uuid(uuid: str):
-    project_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "projects")
+    project_path = PROJECTS_DIR
     conf_files_path = glob.glob(project_path + "/**/docs/CDM/cdmb_config.json", recursive=True)
     response = None
     for conf_file_path in conf_files_path:
@@ -350,7 +360,7 @@ async def get_current_logs(project_id: str):
 
 @app.get("/api/projects")
 def get_projects():
-    project_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "projects")
+    project_path = PROJECTS_DIR
     conf_files_path = glob.glob(project_path + "/**/docs/CDM/cdmb_config.json", recursive=True)
     response = []
     for conf_file_path in conf_files_path:
@@ -1360,6 +1370,107 @@ async def delete_outputs_files(project_id: str):
             output += "\n"
             raise HTTPException(status_code=400, detail=output)
     return {"status_code": status, "output": output}
+
+
+# =========================================================
+# EJECUCIÓN DE SCRIPTS COMO JOBS DE JOBMAN (EUCAIM VRE)
+# =========================================================
+# Additive endpoints: the existing /api/analysis flow is left untouched.
+# Configuration (environment): JOBMAN_BIN, ASPIRE_JOB_IMAGE, ASPIRE_JOB_FLAVOR,
+# ASPIRE_JOBMAN_TIMEOUT. The jobman token is inherited from the VRE session.
+
+def _job_service() -> JobService:
+    return JobService.from_env()
+
+
+def _jobman_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, JobmanNotFound):
+        return HTTPException(status_code=503, detail="jobman CLI is not available in this environment.")
+    if isinstance(exc, JobmanTimeout):
+        return HTTPException(status_code=504, detail=str(exc))
+    if isinstance(exc, (JobmanCommandError, JobmanParseError)):
+        return HTTPException(status_code=502, detail=f"jobman: {exc}")
+    return HTTPException(status_code=500, detail="Unexpected jobman error.")
+
+
+def _job_project(project_id: str) -> str:
+    path = get_project_path_by_uuid(project_id)
+    if not path:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return path
+
+
+def _job_record(path: str, job_name: str):
+    try:
+        record = JobStore(path).get(job_name)
+    except ValueError:
+        record = None
+    if record is None:
+        raise HTTPException(status_code=404, detail="Job not found for this project")
+    return record
+
+
+@app.post("/api/jobs/{project_id}/{script_name}")
+def submit_job(project_id: str, script_name: str):
+    path = _job_project(project_id)
+    try:
+        record = _job_service().submit(project_id, path, script_name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except JobmanError as e:
+        raise _jobman_http_error(e)
+    return record.__dict__
+
+
+@app.get("/api/jobs/{project_id}")
+def list_jobs(project_id: str, refresh: bool = True):
+    path = _job_project(project_id)
+    service = _job_service()
+    records = JobStore(path).list()
+    if refresh:
+        for i, record in enumerate(records):
+            try:
+                records[i] = service.refresh(path, record)
+            except JobmanError:
+                pass  # keep the last known state; details are available per job
+    return {"jobs": [r.__dict__ for r in records]}
+
+
+@app.get("/api/jobs/{project_id}/{job_name}")
+def get_job(project_id: str, job_name: str):
+    path = _job_project(project_id)
+    record = _job_record(path, job_name)
+    try:
+        record = _job_service().refresh(path, record)
+    except JobmanError as e:
+        raise _jobman_http_error(e)
+    return record.__dict__
+
+
+@app.get("/api/jobs/{project_id}/{job_name}/logs", response_class=PlainTextResponse)
+def get_job_logs(project_id: str, job_name: str):
+    path = _job_project(project_id)
+    record = _job_record(path, job_name)
+    if record.log_file:
+        with open(os.path.join(path, "outputs", record.log_file), encoding="utf-8", errors="replace") as f:
+            return f.read()
+    try:
+        return _job_service().cli.logs(record.job_name)
+    except JobmanError as e:
+        raise _jobman_http_error(e)
+
+
+@app.delete("/api/jobs/{project_id}/{job_name}")
+def cancel_job(project_id: str, job_name: str):
+    path = _job_project(project_id)
+    record = _job_record(path, job_name)
+    try:
+        record = _job_service().cancel(path, record)
+    except JobmanError as e:
+        raise _jobman_http_error(e)
+    return record.__dict__
 
 
 # Manejo global de excepciones para devolver JSON puro (sin redirigir)

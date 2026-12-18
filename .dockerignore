@@ -1,0 +1,10 @@
+**/inputs/data.duckdb
+**/.DS_Store
+**/__pycache__
+.git*
+.env
+.env.*
+*.private.*
+tests/
+tools/
+gui_aspire/node_modules/

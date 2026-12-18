@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Local stand-in for the EUCAIM ``jobman`` CLI, for development and tests only.
+
+It reproduces the *observable contract* of the real client (EUCAIM/jobman,
+src/client): sub-commands and flags, output formats (console.dir for
+``details``, log markers for ``logs``, ``[SUCCESS]``/``[ERROR]`` lines with ANSI
+colours) and the quirk that service errors are printed on stderr while the
+process exits with 0. Instead of creating a Kubernetes job it runs the command
+locally in the background.
+
+State lives in $FAKE_JOBMAN_HOME (default ./.fake-jobman).
+
+Knobs for tests:
+  FAKE_JOBMAN_PENDING_SECONDS  report PENDING for N seconds before running
+  FAKE_JOBMAN_DELAY            sleep N seconds before answering any command
+  FAKE_JOBMAN_MALFORMED=1      print garbage for details/logs
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+
+TOKEN_ENV = "JOBMAN_SERVICE_API_TOKEN"
+HOME = os.path.abspath(os.environ.get("FAKE_JOBMAN_HOME", ".fake-jobman"))
+GREEN, YELLOW, RED, CYAN, RESET = "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[36m", "\x1b[0m"
+
+
+def ok(msg):
+    print(GREEN, "[SUCCESS]", RESET, msg)
+
+
+def service_error(msg):
+    # Real client: console.error(...) and exit code 0.
+    print(RED, "[ERROR]", RESET, msg, file=sys.stderr)
+    sys.exit(0)
+
+
+def arg_error(msg):
+    print(RED, "[ERROR]", RESET, msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def js(value, indent=0):
+    """Rough imitation of Node's console.dir formatting."""
+    pad = "  " * (indent + 1)
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    if isinstance(value, list):
+        if not value:
+            return "[]"
+        return "[\n" + ",\n".join(pad + js(v, indent + 1) for v in value) + "\n" + "  " * indent + "]"
+    if isinstance(value, dict):
+        if not value:
+            return "{}"
+        return "{\n" + ",\n".join(f"{pad}{k}: {js(v, indent + 1)}" for k, v in value.items()) + "\n" + "  " * indent + "}"
+    return repr(value)
+
+
+def job_dir(name):
+    return os.path.join(HOME, name)
+
+
+def load(name):
+    path = os.path.join(job_dir(name), "job.json")
+    if not os.path.exists(path):
+        service_error(f"Job '{name}' not found")
+    with open(path) as f:
+        return json.load(f)
+
+
+def status_of(job):
+    d = job_dir(job["name"])
+    exit_file = os.path.join(d, "exit_code")
+    if os.path.exists(exit_file):
+        code = int(open(exit_file).read().strip() or 1)
+        return ("SUCCESS" if code == 0 else "ERROR"), code
+    if os.path.exists(os.path.join(d, "started")):
+        return "RUNNING", None
+    return "PENDING", None
+
+
+def parse_opts(tokens, spec):
+    """spec: {flag: (key, takes_value, multiple)}"""
+    values, i = {}, 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok not in spec:
+            arg_error(f"TypeError [ERR_PARSE_ARGS_UNKNOWN_OPTION]: Unknown option '{tok}'")
+        key, takes_value, multiple = spec[tok]
+        if takes_value:
+            if i + 1 >= len(tokens):
+                arg_error(f"Option '{tok}' argument missing")
+            val = tokens[i + 1]
+            i += 2
+        else:
+            val, i = True, i + 1
+        if multiple:
+            values.setdefault(key, []).append(val)
+        else:
+            values[key] = val
+    return values
+
+
+def cmd_submit(tokens):
+    pos = tokens.index("--") if "--" in tokens else len(tokens)
+    opts = parse_opts(tokens[:pos], {
+        "-e": ("env", True, True), "--env": ("env", True, True),
+        "-j": ("name", True, False), "--job-name": ("name", True, False),
+        "-i": ("image", True, False), "--image": ("image", True, False),
+        "-r": ("flavor", True, False), "--resources-flavor": ("flavor", True, False),
+        "-a": ("annotations", True, False), "--annotations": ("annotations", True, False),
+        "--dry-run": ("dry_run", False, False),
+    })
+    args = tokens[pos + 1:]
+    name = opts.get("name") or str(uuid.uuid4())
+    env = {}
+    for entry in opts.get("env", []):
+        k, sep, v = entry.partition("=")
+        if not sep:
+            arg_error(f"Invalid env entry '{entry}', expected NAME=VALUE")
+        env[k] = v
+    job = {"name": name, "image": opts.get("image", "ubuntu-python:latest"),
+           "flavor": opts.get("flavor", "no-gpu"), "args": args, "env": env,
+           "createdAt": now()}
+    if opts.get("dry_run"):
+        print(json.dumps(job))
+        return
+    if os.path.exists(job_dir(name)):
+        service_error(f"A job named '{name}' already exists")
+    os.makedirs(job_dir(name))
+    with open(os.path.join(job_dir(name), "job.json"), "w") as f:
+        json.dump(job, f)
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "__run__", name],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    print(json.dumps({"jobName": name}))
+
+
+def run_job(name):
+    """Detached worker: executes the job and records its exit code."""
+    job = load(name)
+    d = job_dir(name)
+    time.sleep(float(os.environ.get("FAKE_JOBMAN_PENDING_SECONDS", "0")))
+    env = dict(os.environ, **job["env"])
+    args = job["args"]
+    if len(args) == 1 and " " in args[0]:
+        args = ["sh", "-c", args[0]]  # same convenience as the examples in usage.md
+    with open(os.path.join(d, "stdout.log"), "w") as out:
+        try:
+            proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT, env=env)
+        except OSError as exc:
+            out.write(f"{exc}\n")
+            code = 127
+        else:
+            with open(os.path.join(d, "pid"), "w") as f:
+                f.write(str(os.getpgid(0)))  # process group of this runner (new session)
+            with open(os.path.join(d, "started"), "w") as f:
+                f.write(now())
+            code = proc.wait()
+    if os.path.isdir(d):
+        with open(os.path.join(d, "finished"), "w") as f:
+            f.write(now())
+        with open(os.path.join(d, "exit_code"), "w") as f:
+            f.write(str(code if code >= 0 else 128 - code))
+
+
+def cmd_details(tokens):
+    name = parse_opts(tokens, {"-j": ("name", True, False), "--job-name": ("name", True, False)}).get("name")
+    if not name:
+        arg_error("Please specify the job name for the 'details' command using the flag '-j' followed by the name of the job.")
+    job = load(name)
+    if os.environ.get("FAKE_JOBMAN_MALFORMED"):
+        print("<<garbage>>")
+        return
+    status, code = status_of(job)
+    d = job_dir(name)
+    read = lambda f: open(os.path.join(d, f)).read().strip() if os.path.exists(os.path.join(d, f)) else None
+    print(js({
+        "name": job["name"], "uid": str(uuid.uuid5(uuid.NAMESPACE_URL, job["name"])),
+        "status": status, "createdAt": job["createdAt"], "position": 0,
+        "flavor": job["flavor"], "exitCode": code, "startedAt": read("started"),
+        "finishedAt": read("finished"), "executionDuration": None, "errors": [],
+        "user": "fake-user", "image": job["image"], "privileged": False,
+        "mounts": [], "env": [{"name": k, "value": v} for k, v in job["env"].items()],
+        "command": None, "args": job["args"],
+        "host": {"serverName": "localhost", "user": None, "uid": None, "gid": None},
+        "resources": {"usage": None},
+    }))
+
+
+def cmd_logs(tokens):
+    name = parse_opts(tokens, {"-j": ("name", True, False), "--job-name": ("name", True, False)}).get("name")
+    if not name:
+        arg_error("Please specify the job name for the 'logs' command using the flag '-j' followed by the name of the job.")
+    load(name)
+    if os.environ.get("FAKE_JOBMAN_MALFORMED"):
+        print("<<garbage>>")
+        return
+    path = os.path.join(job_dir(name), "stdout.log")
+    text = open(path, errors="replace").read() if os.path.exists(path) else ""
+    print("----Log begin----\n\n", CYAN, text, RESET, "\n----Log end----")
+
+
+def cmd_delete(tokens):
+    opts = parse_opts(tokens, {"-j": ("name", True, False), "--job-name": ("name", True, False), "--all": ("all", False, False)})
+    names = []
+    if opts.get("all"):
+        names = os.listdir(HOME) if os.path.isdir(HOME) else []
+    elif opts.get("name"):
+        load(opts["name"])
+        names = [opts["name"]]
+    else:
+        arg_error("Please specify the job name for the 'delete' command, or the \"--all\" flag (to remove all your jobs).")
+    for name in names:
+        pid_file = os.path.join(job_dir(name), "pid")
+        if os.path.exists(pid_file):
+            try:
+                os.killpg(int(open(pid_file).read()), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, ValueError):
+                pass
+        shutil.rmtree(job_dir(name), ignore_errors=True)
+    ok("Job(s) delete intent(s) submitted successfully. It may take a while until Kubernetes performs the operation(s).")
+
+
+def cmd_list(_tokens):
+    names = sorted(os.listdir(HOME)) if os.path.isdir(HOME) else []
+    print(f"{'Job Name':<40}{'Status':<12}{'Flavor':<10}")
+    for name in names:
+        job = load(name)
+        print(f"{name:<40}{status_of(job)[0]:<12}{job['flavor']:<10}")
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "__run__":
+        run_job(argv[2])
+        return
+    args = argv[1:]
+    if args[:1] in (["-v"], ["--version"]):
+        print("jobman version 'fake-0.1.0'")
+        return
+    if args[:1] in (["-s"], ["--settings"]):
+        args = args[2:]
+    if not args:
+        print("jobman (fake). Commands: submit, list, details, logs, delete")
+        return
+    time.sleep(float(os.environ.get("FAKE_JOBMAN_DELAY", "0")))
+    if not os.environ.get(TOKEN_ENV):
+        service_error(f"Error: Please define an env variable called '{TOKEN_ENV}' that holds the API token for the application.")
+    command, rest = args[0].lower(), args[1:]
+    handlers = {"submit": cmd_submit, "details": cmd_details, "logs": cmd_logs,
+                "delete": cmd_delete, "list": cmd_list}
+    if command not in handlers:
+        arg_error(f"Unknown command '{command}'")
+    os.makedirs(HOME, exist_ok=True)
+    handlers[command](rest)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
